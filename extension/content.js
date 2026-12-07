@@ -54,6 +54,17 @@
     return c.h >= 1 && !isJapanese(c);
   }
 
+  // ---------------- 和别的翻译工具共存 ----------------
+  // 沉浸式翻译这类双语插件把译文塞进正文节点里（<font class="notranslate immersive-translate-target-wrapper">）。
+  // 不跳过的话，英文帖会读成「英文＋中文译文」，被认成中文帖再翻回英文，还多花一次请求（2026-12-08 实测）。
+  // X 自己从不用 <font>，所以带 notranslate 的 <font> 只可能是别的插件插的。
+  const FOREIGN = 'font.notranslate, .immersive-translate-target-wrapper, [data-immersive-translate-translation-element-mark]';
+  // Chrome 自带的「翻译此页」会给 <html> 加 translated-ltr/rtl，并把文字包进 <font>，但不改 X 标的 lang。
+  // 这时正文已经是浏览器的译文：外文帖已被翻成用户的语言，交给它，不再送翻（否则会把浏览器的中文再翻回英文）；
+  // X 标为中文的帖子浏览器不会动内容，照常翻成英文。
+  const browserTranslated = (el) => /\btranslated-(ltr|rtl)\b/.test(document.documentElement.className) && !!el.querySelector('font')
+    && !(el.getAttribute('lang') || '').toLowerCase().startsWith('zh');
+
   // ---------------- 抽取正文（链接/@/# 换成占位符） ----------------
   function extract(el) {
     const links = [];
@@ -63,6 +74,7 @@
         if (c.nodeType === 3) s += c.nodeValue;
         else if (c.nodeType === 1) {
           if (c.dataset && c.dataset.xbt) continue;
+          if (c.matches(FOREIGN)) continue;
           if (c.tagName === 'A') { s += `[[L${links.length}]]`; links.push(c); }
           else if (c.tagName === 'IMG') s += c.alt || '';
           else if (c.tagName === 'BR') s += '\n';
@@ -145,6 +157,7 @@
     el.__xbtJob = null;
     el.__xbtShowOrig = false; // 以后移出名单时直接回到译文
     el.classList.remove('xbt-hide', 'xbt-pending');
+    el.removeAttribute('translate'); // 交还给原文：别的翻译工具照常可以翻
     const sib = el.nextElementSibling;
     if (sib && sib.dataset && sib.dataset.xbt === 'tr') sib.remove();
     if (el.__xbtOut) { el.__xbtOut.remove(); el.__xbtOut = null; }
@@ -197,6 +210,9 @@
     // X 把字色（和通知里的三行截断）写在原文节点的行内 style 上，只抄 class 会变成默认黑字，深色模式下看不见（PR #6 #7 报的就是这个）
     out.setAttribute('style', el.getAttribute('style') || '');
     out.setAttribute('dir', 'auto');
+    // 译文不让 Chrome 整页翻译、沉浸式这类工具再翻一遍：不然中→英的译文会被翻回中文，反转等于没开（2026-12-08 实测）
+    out.setAttribute('translate', 'no');
+    out.classList.add('notranslate');
     out.setAttribute('lang', job.to === 'en' ? 'en' : 'zh-CN');
     out.classList.add('xbt-out');
     out.textContent = '';
@@ -221,6 +237,7 @@
     if (!job.ents || job.links.length === job.ents.length) job.links.forEach((a, i) => { if (!used.has(i)) out.append(' ', cloneLink(a)); });
     if (!el.__xbtGrp) out.append(chip('⇄', '看原文', () => { el.__xbtShowOrig = true; render(el); }));
     el.classList.add('xbt-hide');
+    el.setAttribute('translate', 'no'); // 藏起来的原文也别让整页翻译去改：改了会被当成新内容再送翻一次；点 ⇄ 看到的也该是原话
     if (el.__xbtGrp && !artBtn) articleButton();
   }
 
@@ -385,6 +402,7 @@
 
   function process(el) {
     if (!S.readOn || !el.isConnected) return;
+    if (browserTranslated(el)) return;
     const { text, links } = extract(el);
     if (text.length < 2) return;
     if (el.__xbtSrc === text) return;
