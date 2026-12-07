@@ -59,11 +59,25 @@
   // 不跳过的话，英文帖会读成「英文＋中文译文」，被认成中文帖再翻回英文，还多花一次请求（2026-12-08 实测）。
   // X 自己从不用 <font>，所以带 notranslate 的 <font> 只可能是别的插件插的。
   const FOREIGN = 'font.notranslate, .immersive-translate-target-wrapper, [data-immersive-translate-translation-element-mark]';
-  // Chrome 自带的「翻译此页」会给 <html> 加 translated-ltr/rtl，并把文字包进 <font>，但不改 X 标的 lang。
-  // 这时正文已经是浏览器的译文：外文帖已被翻成用户的语言，交给它，不再送翻（否则会把浏览器的中文再翻回英文）；
-  // X 标为中文的帖子浏览器不会动内容，照常翻成英文。
-  const browserTranslated = (el) => /\btranslated-(ltr|rtl)\b/.test(document.documentElement.className) && !!el.querySelector('font')
-    && !(el.getAttribute('lang') || '').toLowerCase().startsWith('zh');
+  // Chrome 自带的「翻译此页」会给 <html> 加 translated-ltr/rtl，只把外文的文字段包进 <font> 换成译文，本来就是目标语言的不动。
+  // 正文大半在这种 <font> 里，说明这段已经是浏览器的译文（外文帖被翻成了用户的语言）：交给它，不再送翻，
+  // 否则会把浏览器的中文当中文帖再翻回英文。中文帖里只有 @、链接被包的不算（链接本来就换成占位符）。
+  function browserTranslated(el) {
+    if (!/\btranslated-(ltr|rtl)\b/.test(document.documentElement.className)) return false;
+    let all = 0, tr = 0;
+    const w = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    for (let n = w.nextNode(); n; n = w.nextNode()) {
+      const p = n.parentElement;
+      const a = p.closest('a, [data-xbt]');
+      if (a && el.contains(a)) continue;
+      const f = p.closest('font');
+      if (f && el.contains(f) && f.closest(FOREIGN)) continue;
+      const len = n.nodeValue.trim().length;
+      all += len;
+      if (f && el.contains(f)) tr += len;
+    }
+    return tr > all / 2;
+  }
 
   // ---------------- 抽取正文（链接/@/# 换成占位符） ----------------
   function extract(el) {
@@ -157,7 +171,7 @@
     el.__xbtJob = null;
     el.__xbtShowOrig = false; // 以后移出名单时直接回到译文
     el.classList.remove('xbt-hide', 'xbt-pending');
-    el.removeAttribute('translate'); // 交还给原文：别的翻译工具照常可以翻
+    if (el.__xbtNoTr) { el.removeAttribute('translate'); el.__xbtNoTr = false; } // 交还给原文：别的翻译工具照常可以翻（只撤自己加的）
     const sib = el.nextElementSibling;
     if (sib && sib.dataset && sib.dataset.xbt === 'tr') sib.remove();
     if (el.__xbtOut) { el.__xbtOut.remove(); el.__xbtOut = null; }
@@ -237,7 +251,7 @@
     if (!job.ents || job.links.length === job.ents.length) job.links.forEach((a, i) => { if (!used.has(i)) out.append(' ', cloneLink(a)); });
     if (!el.__xbtGrp) out.append(chip('⇄', '看原文', () => { el.__xbtShowOrig = true; render(el); }));
     el.classList.add('xbt-hide');
-    el.setAttribute('translate', 'no'); // 藏起来的原文也别让整页翻译去改：改了会被当成新内容再送翻一次；点 ⇄ 看到的也该是原话
+    el.setAttribute('translate', 'no'); el.__xbtNoTr = true; // 藏起来的原文也别让整页翻译去改：改了会被当成新内容再送翻一次；点 ⇄ 看到的也该是原话
     if (el.__xbtGrp && !artBtn) articleButton();
   }
 
@@ -597,7 +611,10 @@
     const tt = replyTarget(comp);
     if (!tt) return false;
     // 这里判断的是对方原文的语言，不受阅读方向开关影响，所以用未过滤的 directionFor
-    return directionFor((tt.getAttribute('lang') || '').toLowerCase(), extract(tt).text) === 'en';
+    const lang = (tt.getAttribute('lang') || '').toLowerCase();
+    // 页面被 Chrome 翻过时，外文帖显示的是浏览器的中文：不能据此认成「对方写中文」，否则中文回复会原样发给英文作者
+    if (!lang.startsWith('zh') && browserTranslated(tt)) return false;
+    return directionFor(lang, extract(tt).text) === 'en';
   }
 
   function setEditorText(ed, text) {
