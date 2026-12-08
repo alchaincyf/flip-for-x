@@ -147,7 +147,9 @@ export async function streamBatch(client, spec, items, onItem, { firstTokenMs = 
 export const PROVIDERS = {
   openai: { name: 'GPT', base: 'https://api.openai.com/v1', model: 'gpt-6.2-sol', fast: { reasoning_effort: 'none' } },
   gemini: { name: 'Gemini', base: 'https://generativelanguage.googleapis.com/v1beta/openai', model: 'gemini-3.8-flash', fast: { reasoning_effort: 'low' } }, // Gemini 3/4 的思考关不掉，只能压到 low
-  deepseek: { name: 'DeepSeek', base: 'https://api.deepseek.com', model: 'deepseek-flash', fast: { thinking: { type: 'disabled' } } }, // 默认开思考，翻译要关
+  // 默认开思考，翻译要关。firstMs：正常 0.3–1.3 秒出字，但并发时约 6% 的请求连响应头都不回、卡到超时，
+  // 重发 0.4 秒就好（2026-12-08 实测 80 个并发请求卡 5 个），所以 3 秒没出字就重发，不干等 8 秒
+  deepseek: { name: 'DeepSeek', base: 'https://api.deepseek.com', model: 'deepseek-flash', fast: { thinking: { type: 'disabled' } }, firstMs: 3000 },
   custom: { name: '自定义', base: '', model: '', fast: {} },
 };
 
@@ -193,18 +195,19 @@ async function oaiCall(cfg, system, user, { stream, signal, onText, extra }) {
   }
 }
 
-// 先带 fast 参数、限时等第一个字；参数不被接受（4xx）或超时，就去掉 fast 参数、放宽时限再来一次
+// 先带 fast 参数、限时等第一个字，不行就放宽时限再来一次。只有参数不被接受（400/422）才去掉 fast 参数；
+// 超时、5xx 照原参数重发（去掉了反而开思考，更慢）
 async function withFastFallback(cfg, run, firstMs) {
   const fast = (PROVIDERS[cfg.provider] || {}).fast || {};
   try {
     return await run(fast, firstMs);
   } catch (e) {
     if (e.status && e.status >= 400 && e.status < 500 && e.status !== 400 && e.status !== 422) throw e; // key 错、没额度：重试也没用
-    return await run({}, 30000);
+    return await run(e.status === 400 || e.status === 422 ? {} : fast, 30000);
   }
 }
 
-export async function oaiStreamBatch(cfg, items, onItem, { firstTokenMs = 8000, onPartial, article } = {}) {
+export async function oaiStreamBatch(cfg, items, onItem, { firstTokenMs = (PROVIDERS[cfg.provider] || {}).firstMs || 8000, onPartial, article } = {}) {
   const user = userMsg(items, article);
   const done = new Set();
   await withFastFallback(cfg, async (extra, limitMs) => {
