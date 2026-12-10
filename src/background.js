@@ -143,6 +143,17 @@ const replyWith = (s, e, text, ctx) => (e.p === 'claude' ? claudeReply(getClient
 // 方向开关：to='en' 是中文→英文，to='zh' 是英文→中文。关掉的方向不翻译。
 export const dirAllowed = (s, to) => (to === 'en' ? s.readZhEn !== false : s.readEnZh !== false);
 
+// 按首选服务区分本机 HTTP/1.1 与云端 HTTPS 并发预算：Chrome 对同源 HTTP/1.1 限 6 条 TCP 连接，
+// 本机服务开 10 并发会被预取堵死连接池；云端 HTTP/2 多路复用保持 10 并发不降速。
+function isLocalBase(base) {
+  try { return ['127.0.0.1', 'localhost', '[::1]'].includes(new URL(base).hostname); } catch { return false; }
+}
+async function limitsOf() {
+  const first = buildEngines(await settings())[0];
+  const isLocal = !!(first && first.cfg && isLocalBase(first.cfg.base));
+  return isLocal ? { isLocal: true, maxInflight: 5, maxPrefetch: 1 } : { isLocal: false, maxInflight: 10, maxPrefetch: 4 };
+}
+
 async function handle(msg) {
   const s = await settings();
   const engines = buildEngines(s);
@@ -182,54 +193,83 @@ chrome.runtime.onMessage.addListener((msg, _sender, send) => {
   return true;
 });
 
-// 阅读翻译走长连接：流式，每译完一条立刻推回页面。
+// 阅读翻译走长连接：流式，每译完一条立刻推回页面；支持单请求取消和断连中止。
 chrome.runtime.onConnect.addListener((port) => {
   if (port.name !== 'xbt') return;
+  const active = new Map(); // req → AbortController
+  port.onDisconnect.addListener(() => {
+    for (const c of active.values()) c.abort();
+    active.clear();
+  });
   port.onMessage.addListener(async (msg) => {
-    if (msg.type !== 'batch') return;
-    const s = await settings();
-    // 方向过滤（内容脚本已先过滤一层，这里兜底）：关掉的方向直接不译，页面保留原文
-    const items = (msg.items || []).filter((it) => dirAllowed(s, it.to));
-    const sent = new Set();
-    const byId = new Map(items.map((it) => [it.id, it]));
-    const bad = new Set();
-    const flagged = new Set(); // 判了辱骂的：之后不论谁译出来（重译、Google），都按辱骂推
-    const post = (type, id, r) => { try { port.postMessage({ type, req: msg.req, id, ...r, abusive: r.abusive || flagged.has(id) }); } catch {} };
-    const emit = (id, r, store = true) => {
-      if (sent.has(id)) return;
-      if (!r.text) { if (r.abusive) flagged.add(id); bad.add(id); return; } // 只有判定没有译文：记下判定，下面重译
-      if (wrongLang(byId.get(id), r.text)) { bad.add(id); return; } // 不推到页面，下面重译
-      sent.add(id);
-      post('item', id, r);
-      if (store) cachePut(byId.get(id).key, r.text, r.abusive || flagged.has(id));
-    };
-    // 先查落盘缓存：译过的直接回，剩下的才调模型
-    const hits = await cacheGet(items.map((it) => it.key));
-    items.forEach((it, i) => { const h = hits[i]; if (h && h.text) { sent.add(it.id); post('item', it.id, { text: h.text, abusive: h.abusive }); } });
-    const opts = msg.article ? { article: true, firstTokenMs: 8000 } : {};
-    const partial = (id, r) => {
-      if (sent.has(id) || wrongLang(byId.get(id), r.text)) return;
-      post('partial', id, r);
-    };
-    let error;
-    const engines = buildEngines(s);
-    if (!engines.length && items.some((it) => !sent.has(it.id))) error = notReady(s);
-    // 服务链兜底：按顺序逐个服务尝试，只把还没译出的帖子交给下一个服务顶替
-    for (const e of engines) {
-      const todo = items.filter((it) => !sent.has(it.id));
-      if (!todo.length) break;
-      bad.clear();
-      try { await readWith(s, e, todo, emit, { ...opts, onPartial: partial }); } catch (err) { error = `${e.name}：${errMsg(err)}`; }
-      // 本服务译文语言不对的再译一次：Claude Haiku 换 Sonnet 5.5（同模型重译基本还是错），其他情况交给链上下一个服务
-      const retry = todo.filter((it) => bad.has(it.id) && !sent.has(it.id));
-      if (retry.length && e.p === 'claude') { try { await readWith(retrySettings(s, e), e, retry, emit, { ...opts, onPartial: partial }); } catch {} }
+    if (msg.type === 'abort') {
+      const c = active.get(msg.req);
+      if (c) { active.delete(msg.req); c.abort(); }
+      return;
     }
-    const missing = items.filter((it) => !sent.has(it.id));
-    await Promise.all(missing.map(async (it) => {
-      try { emit(it.id, { text: await googleTranslate(it.text, it.to), abusive: flagged.has(it.id) }, false); } catch {}
-    }));
-    // 判了辱骂但谁都没译出来（重译和 Google 都失败）：照样推一条按辱骂隐藏，正文用原文
-    for (const id of flagged) if (!sent.has(id)) { sent.add(id); post('item', id, { text: byId.get(id).text, abusive: true }); }
-    try { port.postMessage({ type: 'done', req: msg.req, error: missing.length ? error : undefined }); } catch {}
+    if (msg.type === 'limits') {
+      try { port.postMessage({ type: 'limits', ...(await limitsOf()) }); } catch {}
+      return;
+    }
+    if (msg.type !== 'batch') return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    active.set(msg.req, controller);
+    try {
+      const s = await settings();
+      // 方向过滤（内容脚本已先过滤一层，这里兜底）：关掉的方向直接不译，页面保留原文
+      const items = (msg.items || []).filter((it) => dirAllowed(s, it.to));
+      const sent = new Set();
+      const byId = new Map(items.map((it) => [it.id, it]));
+      const bad = new Set();
+      const flagged = new Set(); // 判了辱骂的：之后不论谁译出来（重译、Google），都按辱骂推
+      const post = (type, id, r) => { if (signal.aborted) return; try { port.postMessage({ type, req: msg.req, id, ...r, abusive: r.abusive || flagged.has(id) }); } catch {} };
+      const emit = (id, r, store = true) => {
+        if (signal.aborted || sent.has(id)) return;
+        if (!r.text) { if (r.abusive) flagged.add(id); bad.add(id); return; } // 只有判定没有译文：记下判定，下面重译
+        if (wrongLang(byId.get(id), r.text)) { bad.add(id); return; } // 不推到页面，下面重译
+        sent.add(id);
+        post('item', id, r);
+        if (store) cachePut(byId.get(id).key, r.text, r.abusive || flagged.has(id));
+      };
+      // 先查落盘缓存：译过的直接回，剩下的才调模型
+      const hits = await cacheGet(items.map((it) => it.key));
+      if (signal.aborted) return;
+      items.forEach((it, i) => { const h = hits[i]; if (h && h.text) { sent.add(it.id); post('item', it.id, { text: h.text, abusive: h.abusive }); } });
+      const opts = msg.article ? { article: true, firstTokenMs: 8000, signal } : { signal };
+      const partial = (id, r) => {
+        if (signal.aborted || sent.has(id) || wrongLang(byId.get(id), r.text)) return;
+        post('partial', id, r);
+      };
+      let error;
+      const engines = buildEngines(s);
+      if (!engines.length && items.some((it) => !sent.has(it.id))) error = notReady(s);
+      // 服务链兜底：按顺序逐个服务尝试，只把还没译出的帖子交给下一个服务顶替
+      for (const e of engines) {
+        if (signal.aborted) return;
+        const todo = items.filter((it) => !sent.has(it.id));
+        if (!todo.length) break;
+        bad.clear();
+        try { await readWith(s, e, todo, emit, { ...opts, onPartial: partial }); } catch (err) {
+          if (signal.aborted) return;
+          error = `${e.name}：${errMsg(err)}`;
+        }
+        if (signal.aborted) return;
+        // 本服务译文语言不对的再译一次：Claude Haiku 换 Sonnet 5.5（同模型重译基本还是错），其他情况交给链上下一个服务
+        const retry = todo.filter((it) => bad.has(it.id) && !sent.has(it.id));
+        if (retry.length && e.p === 'claude') { try { await readWith(retrySettings(s, e), e, retry, emit, { ...opts, onPartial: partial }); } catch {} }
+      }
+      if (signal.aborted) return;
+      const missing = items.filter((it) => !sent.has(it.id));
+      await Promise.all(missing.map(async (it) => {
+        try { emit(it.id, { text: await googleTranslate(it.text, it.to, signal), abusive: flagged.has(it.id) }, false); } catch {}
+      }));
+      if (signal.aborted) return;
+      // 判了辱骂但谁都没译出来（重译和 Google 都失败）：照样推一条按辱骂隐藏，正文用原文
+      for (const id of flagged) if (!sent.has(id)) { sent.add(id); post('item', id, { text: byId.get(id).text, abusive: true }); }
+      try { port.postMessage({ type: 'done', req: msg.req, error: missing.length ? error : undefined }); } catch {}
+    } finally {
+      if (active.get(msg.req) === controller) active.delete(msg.req);
+    }
   });
 });

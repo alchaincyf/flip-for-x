@@ -108,7 +108,7 @@ const userMsg = (items, article) => (article ? ARTICLE_NOTE : '') + items.map((i
   '\n\n(' + items.map((it) => `Header first: "@@${it.id} OK" unless the post is a personal attack. Then post ${it.id} in ${LANG[it.to]}.`).join(' ') + ')';
 
 // Claude 流式翻译。firstTokenMs 内没出第一个字就中止重来（对付偶发的十几秒排队）；快速模式失败退回标准速度。
-export async function streamBatch(client, spec, items, onItem, { firstTokenMs = 3500, onPartial, article } = {}) {
+export async function streamBatch(client, spec, items, onItem, { firstTokenMs = 3500, onPartial, article, signal } = {}) {
   const user = userMsg(items, article);
   const done = new Set();
   const attempt = async (params, limitMs) => {
@@ -120,7 +120,7 @@ export async function streamBatch(client, spec, items, onItem, { firstTokenMs = 
       output_config: { effort: 'low' },
       system: [{ type: 'text', text: READ_SYSTEM, cache_control: { type: 'ephemeral' } }],
       messages: [{ role: 'user', content: user }],
-    });
+    }, signal ? { signal } : undefined);
     const timer = setTimeout(() => { if (!got) stream.abort(); }, limitMs);
     stream.on('text', (d) => { got = true; parser.push(d); });
     try {
@@ -135,7 +135,7 @@ export async function streamBatch(client, spec, items, onItem, { firstTokenMs = 
   try {
     await attempt(p, firstTokenMs);
   } catch (e) {
-    if (done.size === items.length) return;
+    if (signal?.aborted || done.size === items.length) return;
     // 重试一次：快速模式退回标准速度；其他情况原样再来
     const { speed, ...std } = p;
     await attempt(std, 15000);
@@ -143,15 +143,18 @@ export async function streamBatch(client, spec, items, onItem, { firstTokenMs = 
 }
 
 // ---------------- OpenAI 兼容接口（GPT / Gemini / DeepSeek / 自定义） ----------------
-// fast：先带上「少思考」参数求快；接口不认这个参数就去掉重试。
+// fast：先带上「少思考」参数求快；接口不认这个参数（400/422）就去掉重试。
 export const PROVIDERS = {
   openai: { name: 'GPT', base: 'https://api.openai.com/v1', model: 'gpt-6.2-sol', fast: { reasoning_effort: 'none' } },
   gemini: { name: 'Gemini', base: 'https://generativelanguage.googleapis.com/v1beta/openai', model: 'gemini-3.8-flash', fast: { reasoning_effort: 'low' } }, // Gemini 3/4 的思考关不掉，只能压到 low
   // 默认开思考，翻译要关。firstMs：正常 0.3–1.3 秒出字，但并发时约 6% 的请求连响应头都不回、卡到超时，
   // 重发 0.4 秒就好（2026-12-08 实测 80 个并发请求卡 5 个），所以 3 秒没出字就重发，不干等 8 秒
   deepseek: { name: 'DeepSeek', base: 'https://api.deepseek.com', model: 'deepseek-flash', fast: { thinking: { type: 'disabled' } }, firstMs: 3000 },
-  custom: { name: '自定义', base: '', model: '', fast: {} },
+  // 自定义接口（含本机 Ollama / llama-server / OpenRouter 等）同样优先关思考；遇 400/422 会记忆降级，只多探一次
+  custom: { name: '自定义', base: '', model: '', fast: { reasoning_effort: 'none' } },
 };
+
+const noFast = new Set(); // 记录不接受 fast 参数的自定义「地址+模型」，避免每条都白撞一次 400/422
 
 async function oaiCall(cfg, system, user, { stream, signal, onText, extra }) {
   const r = await fetch(cfg.base.replace(/\/+$/, '') + '/chat/completions', {
@@ -186,9 +189,11 @@ async function oaiCall(cfg, system, user, { stream, signal, onText, extra }) {
     rest = lines.pop();
     for (const line of lines) {
       const m = line.match(/^data:\s*(.*)$/);
-      if (!m || m[1] === '[DONE]') continue;
+      if (!m) continue;
+      if (m[1] === '[DONE]') { await reader.cancel().catch(() => {}); return; } // 收到结束标记立刻收尾，不等连接 EOF
       let j;
       try { j = JSON.parse(m[1]); } catch { continue; }
+      if (j.choices?.[0]?.finish_reason === 'length') throw new Error('translation truncated');
       const d = j.choices?.[0]?.delta?.content;
       if (d) onText(d);
     }
@@ -197,32 +202,37 @@ async function oaiCall(cfg, system, user, { stream, signal, onText, extra }) {
 
 // 先带 fast 参数、限时等第一个字，不行就放宽时限再来一次。只有参数不被接受（400/422）才去掉 fast 参数；
 // 超时、5xx 照原参数重发（去掉了反而开思考，更慢）
-async function withFastFallback(cfg, run, firstMs) {
-  const fast = (PROVIDERS[cfg.provider] || {}).fast || {};
+async function withFastFallback(cfg, run, firstMs, signal) {
+  const key = cfg.provider === 'custom' ? `${cfg.base}\u0001${cfg.model}` : '';
+  const fast = (key && noFast.has(key)) ? {} : ((PROVIDERS[cfg.provider] || {}).fast || {});
   try {
     return await run(fast, firstMs);
   } catch (e) {
+    if (signal?.aborted) throw e; // 调用方主动取消（滚出屏幕/断连），不再重试
     if (e.status && e.status >= 400 && e.status < 500 && e.status !== 400 && e.status !== 422) throw e; // key 错、没额度：重试也没用
-    return await run(e.status === 400 || e.status === 422 ? {} : fast, 30000);
+    const rejectParam = e.status === 400 || e.status === 422;
+    if (key && rejectParam) noFast.add(key);
+    return await run(rejectParam ? {} : fast, 30000);
   }
 }
 
-export async function oaiStreamBatch(cfg, items, onItem, { firstTokenMs = (PROVIDERS[cfg.provider] || {}).firstMs || 8000, onPartial, article } = {}) {
+export async function oaiStreamBatch(cfg, items, onItem, { firstTokenMs = (PROVIDERS[cfg.provider] || {}).firstMs || 8000, onPartial, article, signal } = {}) {
   const user = userMsg(items, article);
   const done = new Set();
   await withFastFallback(cfg, async (extra, limitMs) => {
-    if (done.size === items.length) return;
+    if (signal?.aborted || done.size === items.length) return;
     const parser = makeParser(onItem, onPartial, done);
     const ac = new AbortController();
     let got = false;
     const timer = setTimeout(() => { if (!got) ac.abort(); }, limitMs);
+    const merged = signal ? AbortSignal.any([signal, ac.signal]) : ac.signal;
     try {
-      await oaiCall(cfg, READ_SYSTEM, user, { stream: true, signal: ac.signal, extra, onText: (d) => { got = true; parser.push(d); } });
+      await oaiCall(cfg, READ_SYSTEM, user, { stream: true, signal: merged, extra, onText: (d) => { got = true; parser.push(d); } });
       parser.end();
     } finally {
       clearTimeout(timer);
     }
-  }, firstTokenMs);
+  }, firstTokenMs, signal);
 }
 
 export async function oaiReply(cfg, draft, context) {
@@ -261,19 +271,24 @@ export async function claudeReply(client, model, draft, context) {
   return text;
 }
 
-// 该译成英文的，译文却还是中文（模型把中文帖改写成了另一版中文）。判断口径同 content.js 的 detect。
+// 译文语言不对：该译成英文却还是中文，或该译成中文却原样吐了英文。判断口径同 content.js 的 detect。
 const count = (s, re) => (s.match(re) || []).length;
 export function wrongLang(it, text) {
-  if (!it || it.to !== 'en') return false;
+  if (!it) return false;
   const t = text.replace(/\[\[L\d+\]\]/g, ' ');
   const h = count(t, /[㐀-鿿豈-﫿]/g);
-  return h >= 2 && h >= count(t, /[A-Za-z]{2,}/g);
+  if (it.to === 'zh') {
+    const src = it.text.replace(/\[\[L\d+\]\]/g, ' ');
+    return count(src, /[A-Za-z]{2,}/g) >= 4 && count(t, /[A-Za-z]{2,}/g) >= 4 && h === 0;
+  }
+  return it.to === 'en' && h >= 2 && h >= count(t, /[A-Za-z]{2,}/g);
 }
 
-export async function googleTranslate(text, to) {
+export async function googleTranslate(text, to, signal) {
   const tl = to === 'zh' ? 'zh-CN' : 'en';
   const r = await fetch(`https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${tl}&dt=t`, {
     method: 'POST',
+    signal,
     headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
     body: 'q=' + encodeURIComponent(text),
   });

@@ -267,14 +267,20 @@
   // ---------------- 翻译队列（长连接流式） ----------------
   const cache = new Map(); // key → {text, abusive}
   const waiting = new Map(); // key → {to, text, els:Set, sent}
-  const reqs = new Map(); // req → [[key, w], ...]
+  const reqs = new Map(); // req → {batch:[[key, w], ...], prefetchOnly, article}
   let inflight = 0;
+  let prefetchInflight = 0;
   let flushTimer = 0;
   let reqSeq = 0;
   let warnedEngine = false;
-  const MAX_INFLIGHT = 10;
+  // 按后端类型自适应并发（由后台返回 limits）：本机 HTTP/1.1 限 5（4 可见 + 1 预取）避免堵死 Chrome 6 连接池，
+  // 云端 HTTPS（HTTP/2 多路复用）保持 10 并发；首包回报前保守用 5/1 防止冷启动被预取占满。
+  let maxInflight = 5;
+  let maxPrefetch = 1;
+  let isLocal = false;
   const MAX_ITEMS = 1;
   const MAX_CHARS = 2500;
+  const RECT_TTL = 80;
   // 长文一次送翻的上限，按「汉字记 1、其他字符记 1/3」折算：约 8000 个汉字，或约 24000 个英文字符（四千词上下）。
   // 一般长文都在一次请求以内；超出的按段落顺序切成几次并行送。
   const ARTICLE_COST = 8000;
@@ -293,11 +299,13 @@
     port.onDisconnect.addListener(() => {
       port = null;
       // 后台被回收：把没回来的重新排队
-      for (const batch of reqs.values()) for (const [, w] of batch) w.sent = false;
+      for (const rec of reqs.values()) for (const [, w] of rec.batch) w.sent = false;
       reqs.clear();
       inflight = 0;
+      prefetchInflight = 0;
       scheduleFlush();
     });
+    try { port.postMessage({ type: 'limits' }); } catch {}
     return port;
   }
 
@@ -322,8 +330,16 @@
   }
 
   function onPortMsg(m) {
-    const batch = reqs.get(m.req);
-    if (!batch) return;
+    if (m.type === 'limits') {
+      maxInflight = m.maxInflight || 10;
+      maxPrefetch = m.maxPrefetch || 1;
+      isLocal = !!m.isLocal;
+      scheduleFlush();
+      return;
+    }
+    const rec = reqs.get(m.req);
+    if (!rec) return;
+    const batch = rec.batch;
     if (m.type === 'partial') {
       const pair = batch[m.id];
       if (!pair || pair.got) return;
@@ -344,6 +360,7 @@
     } else if (m.type === 'done') {
       reqs.delete(m.req);
       inflight--;
+      if (rec.prefetchOnly) prefetchInflight--;
       for (const pair of batch) if (!pair.got) { waiting.delete(pair[0]); pair[1].els.forEach((el) => el.classList.remove('xbt-pending')); }
       if (m.error && !warnedEngine) {
         warnedEngine = true;
@@ -354,37 +371,86 @@
   }
 
   function scheduleFlush() {
-    if (!flushTimer) flushTimer = setTimeout(flush, 30);
+    if (!flushTimer) flushTimer = setTimeout(flush, 12);
+  }
+
+  // 视口距离：带 80ms 缓存，避免每次 flush 逼出重排；视口内为 0，纯预取为 Infinity
+  function vdist(w) {
+    if (!w.els.size) return Infinity;
+    const now = performance.now();
+    const h = window.innerHeight || 800;
+    let best = Infinity;
+    for (const el of w.els) {
+      if (!el.isConnected) continue;
+      let c = el.__xbtDist;
+      if (!c || now - c.t >= RECT_TTL) {
+        const r = el.getBoundingClientRect();
+        const d = (r.bottom >= 0 && r.top <= h) ? 0 : (r.top > 0 ? r.top : -r.bottom);
+        c = el.__xbtDist = { d, t: now };
+      }
+      if (c.d < best) best = c.d;
+    }
+    return best;
+  }
+
+  function abortReq(req) {
+    const rec = reqs.get(req);
+    if (!rec) return;
+    reqs.delete(req);
+    inflight--;
+    if (rec.prefetchOnly) prefetchInflight--;
+    for (const pair of rec.batch) {
+      if (!pair.got) pair[1].sent = false;
+    }
+    try { port && port.postMessage({ type: 'abort', req }); } catch {}
   }
 
   function flush() {
     flushTimer = 0;
-    while (inflight < MAX_INFLIGHT) {
+    const order = [...waiting].filter(([, w]) => !w.sent);
+    order.sort((a, b) => vdist(a[1]) - vdist(b[1])); // 眼前可见帖子最先，近视口次之，纯预取最后
+    const hasVisible = order.some(([, w]) => w.els.size && vdist(w) <= 600);
+    if (hasVisible) {
+      for (const [req, rec] of [...reqs]) {
+        if (rec.article) continue; // 长文整篇翻不中途打断
+        if (isLocal && rec.prefetchOnly) { abortReq(req); continue; } // 本机模型：可见帖立刻抢占后台预取
+        if (!rec.prefetchOnly && rec.batch.every((p) => p.got || vdist(p[1]) > 2000)) abortReq(req); // 已滚远或卸载的旧帖立即取消
+      }
+    }
+    while (inflight < maxInflight) {
       const batch = [];
       let chars = 0;
-      const order = [...waiting].filter(([, w]) => !w.sent);
-      order.sort((a, b) => (b[1].prio ? 1 : 0) - (a[1].prio ? 1 : 0));
-      for (const [k, w] of order) {
+      let batchPrefetch = false;
+      const pending = [...waiting].filter(([, w]) => !w.sent);
+      pending.sort((a, b) => vdist(a[1]) - vdist(b[1]));
+      for (const [k, w] of pending) {
+        const prefetchOnly = !w.els.size && !w.grp;
+        if (!batch.length && prefetchOnly) {
+          const visInflight = inflight - prefetchInflight;
+          if (isLocal && visInflight > 0) continue; // 本机后端：等眼前帖子译完再跑预取
+          if (prefetchInflight >= maxPrefetch) continue;
+        }
         const grp = batch.length ? batch[0][1].grp : 0;
         if (grp) {
           if (w.grp !== grp) continue; // 长文：同一篇的段落按顺序装进同一个请求
           if (chars + costOf(w.text) > ARTICLE_COST) break;
         } else if (batch.length && (batch.length >= MAX_ITEMS || chars + w.text.length > MAX_CHARS)) break;
         w.sent = true;
+        if (!batch.length) batchPrefetch = prefetchOnly;
         batch.push([k, w]);
         chars += batch[0][1].grp ? costOf(w.text) : w.text.length;
       }
       if (!batch.length) return;
       const req = ++reqSeq;
-      reqs.set(req, batch);
+      const article = !!batch[0][1].grp;
+      reqs.set(req, { batch, prefetchOnly: batchPrefetch, article });
       inflight++;
+      if (batchPrefetch) prefetchInflight++;
       try {
-        getPort().postMessage({ type: 'batch', req, article: !!batch[0][1].grp, items: batch.map(([k, w], i) => ({ id: i, key: k, to: w.to, text: w.text })) });
+        getPort().postMessage({ type: 'batch', req, article, items: batch.map(([k, w], i) => ({ id: i, key: k, to: w.to, text: w.text })) });
       } catch {
         port = null;
-        reqs.delete(req);
-        inflight--;
-        batch.forEach(([, w]) => { w.sent = false; });
+        abortReq(req);
         return scheduleFlush();
       }
     }
@@ -786,6 +852,9 @@
     if (ch.readOn || ch.readZhEn || ch.readEnZh || ch.blockOn || ch.keepAuthors) applyReadMode();
     if (ch.keepOrig || ch.replyOn) keepChips();
     if (ch.keepAuthors || ch.readOn) profileEntry();
+    if (port && (ch.serviceOrder || ch.customProviders || ch.customBase || ch.provider || ch.apiKey || ch.openaiKey || ch.geminiKey || ch.deepseekKey)) {
+      try { port.postMessage({ type: 'limits' }); } catch {}
+    }
   });
 
   // Alt+T：一键切换阅读翻译
