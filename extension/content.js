@@ -116,6 +116,12 @@
   function authorOf(el) {
     for (let c = el.closest(POST); c; c = c.parentElement && c.parentElement.closest(POST)) {
       for (const u of c.querySelectorAll('[data-testid="User-Name"]')) if (u.closest(POST) === c) return handleIn(u);
+      // 新版帖子和引用帖各有自己的署名链接，用户名和链接路径应当一致。
+      for (const a of c.querySelectorAll('a[tabindex="-1"][href^="/"]')) {
+        if (a.closest(POST) !== c || a.closest('div[lang], [data-xbt]')) continue;
+        const m = a.getAttribute('href').match(/^\/([A-Za-z0-9_]{1,15})$/);
+        if (m && a.textContent.trim().toLowerCase() === '@' + m[1].toLowerCase()) return m[1].toLowerCase();
+      }
     }
     return '';
   }
@@ -147,7 +153,10 @@
 
   // 个人主页：名字下面放一个小入口，切换「这个账号的帖子看原文」
   function profileEntry() {
-    const u = document.querySelector('[data-testid="primaryColumn"] [data-testid="UserName"]');
+    let u = document.querySelector('[data-testid="primaryColumn"] [data-testid="UserName"]');
+    if (!u && /^\/\w+\/?$/.test(location.pathname) && document.querySelector('main a[href="' + location.pathname.replace(/\/$/, '') + '/photo"]')) {
+      u = document.querySelector('main h1')?.parentElement?.parentElement;
+    }
     const old = document.querySelector('[data-xbt="author"]');
     if (!u || !S.readOn) { if (old) old.remove(); return; }
     const a = handleIn(u);
@@ -497,7 +506,8 @@
   }
 
   // ---------------- 找要翻的东西 ----------------
-  const SEL = '[data-testid="tweetText"]'; // 长文的标题和段落不走这里，归 articleGroups 整篇处理
+  // 新版时间线和引用帖用带语言标记的正文，旧版仍用 tweetText。排除插件自己生成的译文。
+  const SEL = '[data-testid="tweetText"], article div[lang][dir="auto"].whitespace-pre-wrap:not([data-xbt])';
   const ALL = SEL + ',' + ART_PART;
 
   const seen = new WeakSet();
