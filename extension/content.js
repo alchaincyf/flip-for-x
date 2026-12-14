@@ -38,8 +38,13 @@
     if (to === 'zh' && !S.readEnZh) return null;
     return to;
   }
+  // X 自带的自动翻译（Grok）：外文帖直接显示成 X 界面语言的译文，正文上方有一条带 Grok 图标的「Translated from … · Show original」，
+  // 正文节点没有 lang。界面是英文的人看到的是英文译文，照常翻成中文；X 已经给了中文的就不动，不能当成中文帖再翻回英文（2026-12-14 实测）。
+  const XTR = 'article div:has(svg[data-icon="icon-logo-grok"]) + div[dir="auto"].whitespace-pre-wrap:not([lang]):not([data-xbt])';
   function direction(el, text) {
-    return gated(directionFor((el.getAttribute('lang') || '').toLowerCase(), text));
+    const to = directionFor((el.getAttribute('lang') || '').toLowerCase(), text);
+    if (to === 'en' && el.matches(XTR)) return null;
+    return gated(to);
   }
   function directionFor(lang, text) {
     if (lang.startsWith('ja') || lang.startsWith('ko')) return null;
@@ -507,7 +512,7 @@
 
   // ---------------- 找要翻的东西 ----------------
   // 新版时间线和引用帖用带语言标记的正文，旧版仍用 tweetText。排除插件自己生成的译文。
-  const SEL = '[data-testid="tweetText"], article div[lang][dir="auto"].whitespace-pre-wrap:not([data-xbt])';
+  const SEL = '[data-testid="tweetText"], article div[lang][dir="auto"].whitespace-pre-wrap:not([data-xbt]), ' + XTR;
   const ALL = SEL + ',' + ART_PART;
 
   const seen = new WeakSet();
