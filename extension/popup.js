@@ -1,5 +1,5 @@
 const DEFAULTS = {
-  readOn: true, readZhEn: true, readEnZh: true, replyOn: true, blockOn: true, replyLang: 'follow', keepAuthors: [], blockedCount: 0,
+  readOn: true, readZhEn: true, readEnZh: true, replyOn: true, blockOn: true, webOn: true, replyLang: 'follow', keepAuthors: [], blockedCount: 0,
   provider: 'claude', readModel: 'claude-opus-5-5:fast', replyModel: 'claude-opus-5-5:fast', apiKey: '',
   openaiKey: '', openaiModel: 'gpt-6.2-sol', geminiKey: '', geminiModel: 'gemini-3.8-flash',
   deepseekKey: '', deepseekModel: 'deepseek-flash', customKey: '', customModel: '', customBase: '',
@@ -269,7 +269,7 @@ chrome.storage.local.get(DEFAULTS, (s) => {
     customs = kept;
     saveCustoms(customs, buildOrder(cur, customs));
   }
-  for (const id of ['readOn', 'readZhEn', 'readEnZh', 'replyOn', 'blockOn']) $(id).checked = s[id] !== false;
+  for (const id of ['readOn', 'readZhEn', 'readEnZh', 'replyOn', 'blockOn', 'webOn']) $(id).checked = s[id] !== false;
   showTop(s);
   showReplyLang(s.replyLang);
   showAuthors(s.keepAuthors);
@@ -285,7 +285,7 @@ chrome.storage.local.get(DEFAULTS, (s) => {
   showTab(tab);
 });
 
-for (const id of ['readOn', 'readZhEn', 'readEnZh', 'replyOn', 'blockOn']) $(id).addEventListener('change', () => { cur = { ...cur, [id]: $(id).checked }; set({ [id]: $(id).checked }); showChain(); });
+for (const id of ['readOn', 'readZhEn', 'readEnZh', 'replyOn', 'blockOn', 'webOn']) $(id).addEventListener('change', () => { cur = { ...cur, [id]: $(id).checked }; set({ [id]: $(id).checked }); showChain(); });
 for (const id of ['readModel', 'replyModel']) $(id).addEventListener('change', () => { cur = { ...cur, [id]: $(id).value }; set({ [id]: $(id).value }); showChain(); });
 $('apiKey').addEventListener('change', () => { cur = { ...cur, apiKey: $('apiKey').value.trim() }; set({ apiKey: $('apiKey').value.trim() }); showChain(); });
 document.querySelectorAll('[data-key]').forEach((el) => el.addEventListener('change', () => { cur = { ...cur, [el.dataset.key]: el.value.trim() }; set({ [el.dataset.key]: el.value.trim() }); showChain(); }));

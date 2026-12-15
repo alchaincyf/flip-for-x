@@ -189,7 +189,8 @@ chrome.runtime.onConnect.addListener((port) => {
     if (msg.type !== 'batch') return;
     const s = await settings();
     // 方向过滤（内容脚本已先过滤一层，这里兜底）：关掉的方向直接不译，页面保留原文
-    const items = (msg.items || []).filter((it) => dirAllowed(s, it.to));
+    // 网页翻译（右键）是用户点了才翻的，不受 X 上的方向开关管
+    const items = (msg.items || []).filter((it) => msg.web || dirAllowed(s, it.to));
     const sent = new Set();
     const byId = new Map(items.map((it) => [it.id, it]));
     const bad = new Set();
@@ -206,7 +207,7 @@ chrome.runtime.onConnect.addListener((port) => {
     // 先查落盘缓存：译过的直接回，剩下的才调模型
     const hits = await cacheGet(items.map((it) => it.key));
     items.forEach((it, i) => { const h = hits[i]; if (h && h.text) { sent.add(it.id); post('item', it.id, { text: h.text, abusive: h.abusive }); } });
-    const opts = msg.article ? { article: true, firstTokenMs: 8000 } : {};
+    const opts = msg.web ? { web: { title: msg.title || '' } } : msg.article ? { article: true, firstTokenMs: 8000 } : {};
     const partial = (id, r) => {
       if (sent.has(id) || wrongLang(byId.get(id), r.text)) return;
       post('partial', id, r);
@@ -226,10 +227,48 @@ chrome.runtime.onConnect.addListener((port) => {
     }
     const missing = items.filter((it) => !sent.has(it.id));
     await Promise.all(missing.map(async (it) => {
-      try { emit(it.id, { text: await googleTranslate(it.text, it.to), abusive: flagged.has(it.id) }, false); } catch {}
+      // 网页段落里的链接标记 <a0>…</a0> Google 会弄乱，兜底时去掉（译文里就没有链接了）
+      const src = msg.web ? it.text.replace(/<\/?a\d+>/g, '') : it.text;
+      try { emit(it.id, { text: await googleTranslate(src, it.to), abusive: flagged.has(it.id) }, false); } catch {}
     }));
     // 判了辱骂但谁都没译出来（重译和 Google 都失败）：照样推一条按辱骂隐藏，正文用原文
     for (const id of flagged) if (!sent.has(id)) { sent.add(id); post('item', id, { text: byId.get(id).text, abusive: true }); }
     try { port.postMessage({ type: 'done', req: msg.req, error: missing.length ? error : undefined }); } catch {}
   });
+});
+
+// ---------------- 任意网页：右键菜单翻译 ----------------
+// 只在用户点菜单时，靠 activeTab 临时拿到这个标签页的权限注入 web.js，不在任何网站常驻，也不需要「读取所有网站」权限。
+// 设置里的 webOn 关掉后，菜单整个撤掉。
+const MENUS = [
+  { id: 'xbtw-normal', title: '翻译此页（只看中文）', contexts: ['page', 'frame', 'link', 'image', 'selection'] },
+  { id: 'xbtw-bilingual', title: '翻译此页（双语对照）', contexts: ['page', 'frame', 'link', 'image', 'selection'] },
+  { id: 'xbtw-selection', title: '翻译选中的文字', contexts: ['selection'] },
+];
+let menuSync = Promise.resolve();
+function syncMenus() {
+  menuSync = menuSync.then(async () => {
+    const { webOn } = await chrome.storage.local.get({ webOn: true });
+    await chrome.contextMenus.removeAll();
+    if (!webOn) return;
+    for (const m of MENUS) chrome.contextMenus.create({ ...m, documentUrlPatterns: ['http://*/*', 'https://*/*', 'file:///*'] }, () => void chrome.runtime.lastError);
+  }).catch(() => {});
+}
+chrome.runtime.onInstalled.addListener(syncMenus);
+chrome.runtime.onStartup.addListener(syncMenus);
+chrome.storage.onChanged.addListener((ch) => { if (ch.webOn) syncMenus(); });
+
+chrome.contextMenus.onClicked.addListener(async (info, tab) => {
+  if (!tab || tab.id == null || tab.id < 0) return;
+  const mode = info.menuItemId === 'xbtw-normal' ? 'normal' : info.menuItemId === 'xbtw-bilingual' ? 'bilingual' : 'selection';
+  // 选中文字在 iframe 里时注入到那个 iframe；拿不到它的权限（跨域 iframe）就退回顶层页面
+  const frames = mode === 'selection' && info.frameId ? [info.frameId, 0] : [0];
+  for (const frameId of frames) {
+    try {
+      const target = { tabId: tab.id, frameIds: [frameId] };
+      await chrome.scripting.executeScript({ target, files: ['web.js'] });
+      await chrome.scripting.executeScript({ target, func: (m, t) => window.__xbtw && window.__xbtw.run(m, t), args: [mode, info.selectionText || ''] });
+      return;
+    } catch {}
+  }
 });

@@ -18,6 +18,7 @@
 - **中文原样发**：发帖、引用时写了中文，Post 左边会出现一个胶囊，写着点 Post 会发出什么；点一下在「译成英文发」和「中文原样发」之间切换。
 - **这些人不翻译**：在某人的主页点「这个账号的帖子都看原文」，以后这个账号的帖子都不翻译，时间线、通知、引用卡片、长文里都算；设置页里也能增删。
 - **屏蔽谩骂**：人身攻击、辱骂类的帖子直接隐藏。
+- **任意网页右键翻译**：在别的网站上右键「反转X」，可以把整页翻成中文（只看中文，或原文在上、译文在下的双语对照），也可以只翻选中的文字。只翻滚到眼前的段落，右下角随时切换译文、双语、原文。公司名、产品名和 LLM 这类业内术语保留原文。设置页可以关掉这个菜单。
 
 翻译模型可以自己选：Claude、GPT、Gemini、DeepSeek，或者任意多个 OpenAI 兼容接口（OpenRouter、硅基流动、阿里云百炼、本机 Ollama……）。在设置里把它们排成一条服务链：排在前面的出错时，后面的自动顶替，整条链都不可用时用 Google 翻译顶上。用你自己的 API key，没配好的服务自动跳过。只想看一个方向的翻译，可以在设置页「更多」里关掉另一个方向。
 
@@ -71,6 +72,7 @@ MIT。本插件与 X Corp. 没有关联。
 - **Keep original**: when you write Chinese in a post or quote, a pill next to Post says what will be sent; click it to switch between translating to English and posting your Chinese as is.
 - **Skip some accounts**: on a profile page, choose to keep that account untranslated, in the timeline, notifications, quotes and articles alike; manage the list in settings.
 - **Hide abuse**: insulting and harassing posts are hidden.
+- **Right-click translation on any site**: right-click "Flip for X" on any other page to translate it into Chinese, either translation only or bilingual (original above, translation below), or translate just the selected text. Only paragraphs you scroll to are translated, and a small bar switches between translation, bilingual and original. Company and product names and terms like LLM stay in English. The menu can be turned off in settings.
 
 Bring your own model: Claude, GPT, Gemini, DeepSeek or any number of OpenAI-compatible endpoints, with your own API keys. Put them in order in settings: when one fails, the next takes over, and Google Translate is the last resort. Either reading direction can be switched off under "More".
 

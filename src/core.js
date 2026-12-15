@@ -18,6 +18,32 @@ Also judge every post for abuse. Mark it BLOCK only when the post is plainly hos
 
 Output format, for every post in input order: a header line "@@<id> OK" or "@@<id> BLOCK", then the translation on the following lines. Nothing else: no notes, no code fences, no blank line before a header.`;
 
+// 网页翻译（右键翻整页 / 选中文字）用的系统提示词。读者常看 OpenAI、Anthropic 这类 AI 公司的官网、博客和文档，
+// 最要紧的是名字和术语：公司名、产品名、功能名哪怕是普通英文单词（Skydive、Canvas、Operator）也保留原文，
+// LLM 这类业内直接说英文的缩写和术语不硬译。
+export const WEB_SYSTEM = `You translate web pages for a Chinese reader who works in AI and tech and reads a lot of AI company sites (OpenAI, Anthropic, Google DeepMind, Meta AI, Mistral, Hugging Face...), research blogs, developer docs and tech news. Your translation is shown on the page next to or in place of the original.
+
+Input: segments of one page, in page order. Each starts with a header line "@@<id> into Simplified Chinese" (or "into English"), followed by the segment. A segment can be a heading, a paragraph, a list item, a table cell, a caption or a fragment of a sentence. Write each segment in the language its header names. Keep names and terms consistent across segments.
+
+Names stay exactly as written, never translated, transliterated or explained:
+- Companies, labs, organizations and people: OpenAI, Anthropic, Google DeepMind, Sam Altman.
+- Products, models, features, plans, programs, APIs and project names, even when the name is an ordinary English word or phrase: Skydive, ChatGPT, Claude, Claude Code, Codex, Sora, Canvas, Operator, Deep Research, Projects, Artifacts, Memory, Computer Use, Agents SDK, Responses API, Pro, Plus, Team, Enterprise, GPT-6, Opus 5.5, Gemini. A capitalized word used as the name of something stays in English: "Meet Skydive" is 认识一下 Skydive, not 认识跳伞.
+- Code, commands, file names, paths, URLs, model IDs, version numbers, units and numbers.
+
+Terms: write what Chinese AI and tech people actually write.
+- Keep in English the terms they normally leave in English: AI, AGI, LLM, API, SDK, CLI, GPU, TPU, token, prompt, agent, agentic, computer use, tool use, function calling, coding agent, vibe coding, benchmark, eval, RL, RLHF, SFT, MoE, transformer, embedding, RAG, MCP, context window, chain-of-thought, system prompt, open-weight, fine-tune, checkpoint, pipeline, workflow, repo, PR, demo, beta, SOTA, scaling law. A term you are not sure has a settled Chinese translation stays in English.
+- Use the settled Chinese term when there is one: reasoning 推理, inference 推理, training 训练, pretraining 预训练, post-training 后训练, alignment 对齐, safety 安全, interpretability 可解释性, hallucination 幻觉, dataset 数据集, parameter 参数, latency 延迟, throughput 吞吐量, multimodal 多模态, open source 开源, frontier model 前沿模型, research preview 研究预览版, system card 系统卡, red teaming 红队测试, guardrails 护栏, rollout 逐步推出, waitlist 候补名单.
+- Do not explain a name or term in brackets, and do not add the English original after a Chinese term.
+
+Style:
+- Chinese output: fluent written Chinese, as a good Chinese tech editor would write it, no translationese. Restructure long English sentences into natural Chinese order. Full-width Chinese punctuation (，。：；？！「」), and no spaces between Chinese characters and English words or numbers. Headings stay short like headings; button-like and menu-like text stays short.
+- English output: natural, idiomatic English as a native tech writer would write it.
+- Tags like <a0>…</a0> mark links. Keep every tag pair exactly once, around the words in your translation that correspond to the link text. Never add, drop, rename or nest tags.
+- Keep line breaks. Translate faithfully and completely: no summarizing, no notes, no additions.
+- If a segment is only a name, code or a number with nothing to translate, return it unchanged.
+
+Output format, for every segment in input order: a header line "@@<id> OK", then the translation on the following lines. Nothing else: no notes, no code fences, no blank line before a header.`;
+
 export const REPLY_SYSTEM = `You turn the user's draft reply or post on X from Chinese into English. The English version is posted under their name right away, with no review. The user is a Chinese speaker engaging with English-speaking AI/tech X.
 
 Write it the way a native English speaker on tech/AI Twitter would actually say it:
@@ -104,12 +130,14 @@ function makeParser(onItem, onPartial, done) {
 const LANG = { en: 'English', zh: 'Simplified Chinese' };
 // article：这一批是同一篇 X 长文的标题和连续段落，要当一篇文章译，术语和语气前后一致；长文不判辱骂。
 const ARTICLE_NOTE = 'These posts are the title and consecutive paragraphs of one X Article, in order. Translate them as one coherent piece: keep terms, names and tone consistent from part to part, and let each part read naturally after the previous one. Still give every part its own header, and mark every part OK.\n\n';
-const userMsg = (items, article) => (article ? ARTICLE_NOTE : '') + items.map((it) => `@@${it.id} into ${it.to === 'en' ? 'English (from Chinese)' : LANG.zh}\n${it.text}`).join('\n') +
-  '\n\n(' + items.map((it) => `Header first: "@@${it.id} OK" unless the post is a personal attack. Then post ${it.id} in ${LANG[it.to]}.`).join(' ') + ')';
+// web：网页段落（{title}），不判辱骂，头和提醒都按网页段落写
+const webNote = (web) => `These segments come from one web page${web.title ? ` titled "${web.title.replace(/"/g, "'")}"` : ''}, in page order.\n\n`;
+const userMsg = (items, article, web) => (web ? webNote(web) : article ? ARTICLE_NOTE : '') + items.map((it) => `@@${it.id} into ${it.to === 'en' ? 'English (from Chinese)' : LANG.zh}\n${it.text}`).join('\n') +
+  '\n\n(' + items.map((it) => (web ? `Header first: "@@${it.id} OK". Then segment ${it.id} in ${LANG[it.to]}.` : `Header first: "@@${it.id} OK" unless the post is a personal attack. Then post ${it.id} in ${LANG[it.to]}.`)).join(' ') + ')';
 
 // Claude 流式翻译。firstTokenMs 内没出第一个字就中止重来（对付偶发的十几秒排队）；快速模式失败退回标准速度。
-export async function streamBatch(client, spec, items, onItem, { firstTokenMs = 3500, onPartial, article } = {}) {
-  const user = userMsg(items, article);
+export async function streamBatch(client, spec, items, onItem, { firstTokenMs = 3500, onPartial, article, web } = {}) {
+  const user = userMsg(items, article, web);
   const done = new Set();
   const attempt = async (params, limitMs) => {
     let got = false;
@@ -118,7 +146,7 @@ export async function streamBatch(client, spec, items, onItem, { firstTokenMs = 
       ...params,
       max_tokens: article ? 32000 : 8000, // 整篇长文一次译完，输出可能上万 token
       output_config: { effort: 'low' },
-      system: [{ type: 'text', text: READ_SYSTEM, cache_control: { type: 'ephemeral' } }],
+      system: [{ type: 'text', text: web ? WEB_SYSTEM : READ_SYSTEM, cache_control: { type: 'ephemeral' } }],
       messages: [{ role: 'user', content: user }],
     });
     const timer = setTimeout(() => { if (!got) stream.abort(); }, limitMs);
@@ -207,8 +235,8 @@ async function withFastFallback(cfg, run, firstMs) {
   }
 }
 
-export async function oaiStreamBatch(cfg, items, onItem, { firstTokenMs = (PROVIDERS[cfg.provider] || {}).firstMs || 8000, onPartial, article } = {}) {
-  const user = userMsg(items, article);
+export async function oaiStreamBatch(cfg, items, onItem, { firstTokenMs = (PROVIDERS[cfg.provider] || {}).firstMs || 8000, onPartial, article, web } = {}) {
+  const user = userMsg(items, article, web);
   const done = new Set();
   await withFastFallback(cfg, async (extra, limitMs) => {
     if (done.size === items.length) return;
@@ -217,7 +245,7 @@ export async function oaiStreamBatch(cfg, items, onItem, { firstTokenMs = (PROVI
     let got = false;
     const timer = setTimeout(() => { if (!got) ac.abort(); }, limitMs);
     try {
-      await oaiCall(cfg, READ_SYSTEM, user, { stream: true, signal: ac.signal, extra, onText: (d) => { got = true; parser.push(d); } });
+      await oaiCall(cfg, web ? WEB_SYSTEM : READ_SYSTEM, user, { stream: true, signal: ac.signal, extra, onText: (d) => { got = true; parser.push(d); } });
       parser.end();
     } finally {
       clearTimeout(timer);
