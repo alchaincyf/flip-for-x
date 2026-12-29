@@ -42,7 +42,10 @@
   // 正文节点没有 lang。界面是英文的人看到的是英文译文，照常翻成中文；X 已经给了中文的就不动，不能当成中文帖再翻回英文（2026-12-14 实测）。
   const XTR = 'article div:has(svg[data-icon="icon-logo-grok"]) + div[dir="auto"].whitespace-pre-wrap:not([lang]):not([data-xbt])';
   function direction(el, text) {
-    const to = directionFor((el.getAttribute('lang') || '').toLowerCase(), text);
+    const lang = (el.getAttribute('lang') || '').toLowerCase();
+    // Article 有时用单个英文词做小标题，普通帖仍要两个词。带破折号的署名不算。
+    if (!lang && el.__xbtGrp && /^[a-z]{2,}[.!?:…]?$/i.test(text)) return gated('zh');
+    const to = directionFor(lang, text);
     if (to === 'en' && el.matches(XTR)) return null;
     return gated(to);
   }
@@ -119,6 +122,9 @@
     return m ? m[1].toLowerCase() : '';
   }
   function authorOf(el) {
+    // 专注模式没有外层 article，作者链接在标题和正文之间。
+    const byline = el.__xbtGrp?.root.querySelector(':scope > [data-article-part="byline"]');
+    if (byline && !el.closest('article')) return handleIn(byline);
     for (let c = el.closest(POST); c; c = c.parentElement && c.parentElement.closest(POST)) {
       for (const u of c.querySelectorAll('[data-testid="User-Name"]')) if (u.closest(POST) === c) return handleIn(u);
       // 新版帖子和引用帖各有自己的署名链接，用户名和链接路径应当一致。
@@ -243,6 +249,7 @@
     out.classList.add('notranslate');
     out.setAttribute('lang', job.to === 'en' ? 'en' : 'zh-CN');
     out.classList.add('xbt-out');
+    if (el.tagName === 'LI' && el.hasAttribute('value')) out.value = el.value;
     out.textContent = '';
     if (el.__xbtShowOrig) {
       el.classList.remove('xbt-hide');
@@ -456,17 +463,23 @@
   // 以前每段各自一个请求、各自一个 ⇄（一篇 87 段就是 87 个请求、87 个按钮）。现在标题和正文各段归成一组，
   // 等段落渲染稳定后按顺序整篇送翻（ARTICLE_COST 以内是一次请求），译文逐段流式填回；右下角一个按钮切整篇原文/译文。
   // 图片和嵌在文中的帖子（section 块）不算段落，嵌入帖照普通帖子各翻各的。注意 X 的普通链接 <a> 也带 role="link"，只能按 div[role=link] 认卡片。
-  const ART_READ = '[data-testid="twitterArticleReadView"]';
-  const ART_PART = '[data-testid="twitter-article-title"], [data-testid="twitterArticleRichTextView"] [data-block="true"]';
-  const partsOf = (root) => [...root.querySelectorAll(ART_PART)].filter((b) => b.tagName !== 'SECTION' && !b.querySelector('article, div[role="link"], [data-testid="tweetText"]'));
+  // 新版标题、署名、正文是兄弟节点。只取正文里的文字块，不把译文、代码或内嵌帖算进来。
+  const ART_READ = '[data-testid="twitterArticleReadView"], [data-article-part="body"]';
+  const articleRoot = (el) => el?.hasAttribute('data-article-part') ? el.parentElement : el;
+  const ART_TITLE = '[data-testid="twitter-article-title"], [data-article-part="title"]';
+  const ART_PART = ART_TITLE + ', [data-testid="twitterArticleRichTextView"] [data-block="true"], [data-article-part="body"] :is(p,h1,h2,h3,h4,h5,h6,blockquote,li):not([data-xbt])';
+  const partsOf = (root) => [...root.querySelectorAll(ART_PART)].filter((b) =>
+    b.tagName !== 'SECTION' && !b.closest('[data-xbt], pre, [data-article-part="body"] article') &&
+    !b.querySelector('article, div[role="link"], [data-testid="tweetText"], p, li'));
   let grpSeq = 0;
   function articleGroups() {
-    document.querySelectorAll(ART_READ).forEach((root) => {
+    document.querySelectorAll(ART_READ).forEach((view) => {
       if (!S.readOn) return;
+      const root = articleRoot(view);
       const parts = partsOf(root);
       if (!parts.length) return;
       const sig = parts.length + ':' + parts.reduce((n, p) => n + p.textContent.length, 0);
-      if (root.__xbtDone === sig) return;
+      if (root.__xbtDone === sig && parts.every((p) => p.__xbtGrp === root.__xbtGrp)) return;
       if (root.__xbtSig !== sig) { // 还在渲染：等它 400ms 不变再动手，免得半篇先送出去
         root.__xbtSig = sig;
         clearTimeout(root.__xbtTimer);
@@ -486,7 +499,7 @@
   }
   let artBtn = null;
   function articleButton() {
-    const root = document.querySelector(ART_READ);
+    const root = articleRoot(document.querySelector(ART_READ));
     const g = root && root.__xbtGrp;
     const show = g && S.readOn && partsOf(root).some((p) => p.__xbtJob && p.__xbtJob.tr);
     if (!show) { if (artBtn) { artBtn.remove(); artBtn = null; } return; }
@@ -502,9 +515,9 @@
       document.body.append(artBtn);
     }
     artBtn.__g = g;
-    const col = document.querySelector('[data-testid="primaryColumn"]');
-    const r = col ? col.getBoundingClientRect() : null;
-    artBtn.style.left = r && r.width ? `${Math.round(r.right - 16)}px` : '';
+    const col = document.querySelector('[data-testid="primaryColumn"]') || root;
+    const r = col.getBoundingClientRect();
+    artBtn.style.left = `${Math.round((r.width ? r.right : innerWidth) - 16)}px`;
     const label = g.showOrig ? '⇄ 整篇看译文' : '⇄ 整篇看原文';
     if (artBtn.textContent !== label) artBtn.textContent = label;
     artBtn.title = g.showOrig ? '整篇切回译文' : '整篇切回原文';
@@ -512,7 +525,9 @@
 
   // ---------------- 找要翻的东西 ----------------
   // 新版时间线和引用帖用带语言标记的正文，旧版仍用 tweetText。排除插件自己生成的译文。
-  const SEL = '[data-testid="tweetText"], article div[lang][dir="auto"].whitespace-pre-wrap:not([data-xbt]), ' + XTR;
+  const POST_TEXT = 'div[lang][dir="auto"].whitespace-pre-wrap:not([data-xbt])';
+  const ART_CARD = 'article a[class~="group/article-card"] .font-article[dir="auto"]:not([data-xbt])';
+  const SEL = '[data-testid="tweetText"], article ' + POST_TEXT + ', ' + XTR + ', ' + ART_CARD;
   const ALL = SEL + ',' + ART_PART;
 
   const seen = new WeakSet();
@@ -581,13 +596,15 @@
   });
 
   // ---------------- 发送前把中文翻成英文 ----------------
-  const SEND_SEL = '[data-testid="tweetButton"],[data-testid="tweetButtonInline"]';
-  const EDITOR_SEL = '[data-testid^="tweetTextarea_"][contenteditable="true"]';
+  // 新版详情页和弹窗都用 data-composer，工具栏也有一排 button，只有主按钮负责发送。
+  const SEND_SEL = '[data-testid="tweetButton"],[data-testid="tweetButtonInline"],[data-composer] button.bg-btn-primary';
+  const EDITOR_SEL = '[data-testid^="tweetTextarea_"][contenteditable="true"],[data-composer] textarea[aria-multiline="true"]';
   let bypass = false;
   const busy = new WeakSet();
 
-  const editorsIn = (c) => [...c.querySelectorAll(EDITOR_SEL)].filter((e) => /^tweetTextarea_\d+$/.test(e.dataset.testid));
+  const editorsIn = (c) => [...c.querySelectorAll(EDITOR_SEL)].filter((e) => e.tagName === 'TEXTAREA' || /^tweetTextarea_\d+$/.test(e.dataset.testid));
   const editorText = (ed) => {
+    if (ed.tagName === 'TEXTAREA') return ed.value;
     const blocks = ed.querySelectorAll('[data-block="true"]');
     return blocks.length ? [...blocks].map((b) => b.textContent).join('\n') : ed.textContent;
   };
@@ -601,6 +618,8 @@
 
   // 从某个节点往上，找同时含输入框和发送按钮的那一层
   function composerOf(node) {
+    const modern = node.closest('[data-composer]');
+    if (modern) return modern;
     for (let c = node; c && c !== document.documentElement; c = c.parentElement) {
       if (editorsIn(c).length && c.querySelector(SEND_SEL)) return c;
     }
@@ -610,6 +629,13 @@
   function replyTarget(comp) {
     const ed = editorsIn(comp)[0];
     const dialog = comp.closest('[role="dialog"]');
+    if (comp.matches('[data-composer]')) {
+      // 详情页回复框在原帖内部；弹窗原文在表单里，没有 article。排除引用帖和已经插入的译文。
+      const parent = dialog || comp.closest('article');
+      return parent && [...parent.querySelectorAll(POST_TEXT + ', ' + ART_TITLE)].find((el) =>
+        el.closest('article, [role="dialog"]') === parent && !el.closest('div[role="link"], [data-xbt]') &&
+        (el.compareDocumentPosition(ed) & Node.DOCUMENT_POSITION_FOLLOWING));
+    }
     const scope = dialog || document.querySelector('[data-testid="primaryColumn"]') || document;
     const arts = [...scope.querySelectorAll('article[data-testid="tweet"]')];
     let best = null;
@@ -633,6 +659,12 @@
   }
 
   function setEditorText(ed, text) {
+    if (ed.tagName === 'TEXTAREA') {
+      // 走原生 setter 再发 input，让 React 同步内部草稿和可见文字层。旧 Draft.js 仍走 bridge。
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(ed, text);
+      ed.dispatchEvent(new Event('input', { bubbles: true }));
+      return;
+    }
     return new Promise((resolve, reject) => {
       const rid = Math.random().toString(36).slice(2);
       ed.setAttribute('data-xbt-ed', rid);
@@ -656,19 +688,24 @@
     const t = toast('正在翻成英文…', 'busy', 0);
     try {
       const context = replyContext(comp);
+      const drafts = eds.map((ed) => editorText(ed));
       const results = [];
-      for (const ed of eds) {
-        const r = await chrome.runtime.sendMessage({ type: 'reply', text: editorText(ed).trim(), context });
-        if (!r || !r.text) throw new Error((r && r.error) || '翻译失败');
+      for (const [i, ed] of eds.entries()) {
+        const r = await chrome.runtime.sendMessage({ type: 'reply', text: drafts[i].trim(), context });
+        if (!r || !r.text?.trim()) throw new Error((r && r.error) || '翻译失败');
+        if (norm(r.text) === norm(drafts[i]) || (needsReplyTr(r.text) && !/[a-z]/i.test(r.text))) throw new Error('没有得到英文译文，请检查后重试');
         results.push({ ed, ...r });
       }
+      if (eds.some((ed, i) => !ed.isConnected || editorText(ed) !== drafts[i])) throw new Error('翻译时草稿已更改，请重新发送');
       for (const r of results) await setEditorText(r.ed, r.text);
-      const ok = await waitFor(() => results.every((r) => norm(editorText(r.ed)) === norm(r.text)), 3000);
+      const written = () => results.every((r) => r.ed.isConnected && norm(editorText(r.ed)) === norm(r.text));
+      const ok = await waitFor(written, 3000);
       if (!ok) throw new Error('英文没能写进输入框');
       const anchor = results[0].ed;
       let btn = null;
       const ready = await waitFor(() => { btn = (composerOf(anchor) || comp).querySelector(SEND_SEL); return btnReady(btn); }, 2500);
       if (!ready) throw new Error('发送按钮不可用（可能超出字数），英文已填好，请检查后手动发送');
+      if (!written()) throw new Error('草稿已更改，请重新发送');
       bypass = true;
       try { btn.click(); } finally { bypass = false; }
       const viaGoogle = results.some((r) => r.engine === 'google');
@@ -725,17 +762,22 @@
     if (bypass || !S.replyOn) return;
     const comp = composerOf(from);
     if (!comp) return;
+    if (busy.has(comp)) { e.preventDefault(); e.stopImmediatePropagation(); return; }
     const sendBtn = comp.querySelector(SEND_SEL);
     const isReply = sendBtn && isReplyBtn(sendBtn);
     if (S.keepOrig && sendBtn && !isReply) return;
-    if (isReply && S.replyLang === 'follow' && replyingToChinese(comp)) { toast('对方写的是中文，按中文原样回复', 'ok', 2500); return; } // 对方写中文，就用中文回
     const eds = editorsIn(comp).filter((ed) => needsReplyTr(editorText(ed)));
     if (!eds.length) return;
+    if (isReply && S.replyLang === 'follow' && replyingToChinese(comp)) { toast('对方写的是中文，按中文原样回复', 'ok', 2500); return; } // 对方写中文，就用中文回
     e.preventDefault();
     e.stopImmediatePropagation();
     if (!alive()) return staleToast(); // 宁可拦下不发，也不让中文原样发出去
-    if (!busy.has(comp)) translateAndSend(comp, eds);
+    translateAndSend(comp, eds);
   }
+
+  document.addEventListener('input', (e) => {
+    if (e.target.matches?.('[data-composer] textarea')) keepChips();
+  }, true);
 
   window.addEventListener('click', (e) => {
     const btn = e.target && e.target.closest && e.target.closest(SEND_SEL);
